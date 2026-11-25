@@ -879,6 +879,21 @@ export const readWorkbookData = async (
   return { members: [...members.values()], accounts, borrowers, removedBorrowerTransactions, profitTransfers, otherProfits: otherProfitsSheet ? otherProfits : undefined, profitCashouts, undoTransactions, deletedSavingsTransactions, deletedProfitTransactions, deletedLoans }
 }
 
+export const readWorkbookFile = async (file: File) => {
+  const directory: DatabaseDirectoryHandle = {
+    name: file.name,
+    queryPermission: async () => 'granted',
+    requestPermission: async () => 'granted',
+    getFileHandle: async () => ({
+      getFile: async () => file,
+      createWritable: async () => {
+        throw new Error('The migration workbook is read-only.')
+      },
+    }),
+  }
+  return readWorkbookData(directory)
+}
+
 export const writeWorkbookData = async (
   directory: DatabaseDirectoryHandle,
   members: Member[],

@@ -1,33 +1,11 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  chooseDatabaseDirectory,
-  createPasswordHash,
-  loadSavedDirectory,
-  loadSavedDeletedProfitTransactions,
-  loadSavedDeletedLoans,
-  loadSavedDeletedSavingsTransactions,
-  loadSavedMembers,
-  loadSavedOtherProfits,
-  loadSavedProfitCashouts,
-  loadSavedUndoTransactions,
-  readWorkbookData,
-  saveDirectory,
-  saveDeletedProfitTransactionsLocally,
-  saveDeletedLoansLocally,
-  saveDeletedSavingsTransactionsLocally,
-  saveMembersLocally,
-  saveOtherProfitsLocally,
-  saveProfitCashoutsLocally,
-  saveUndoTransactionsLocally,
-  supportsDatabaseFolder,
-  verifyPassword,
-  writeWorkbookData,
+  readWorkbookFile,
   type AccountRole,
   type AppUndoTransaction,
   type Borrower,
   type DatabaseAccount,
-  type DatabaseDirectoryHandle,
   type DeletedLoanRecord,
   type DeletedProfitTransaction,
   type DeletedSavingsTransaction,
@@ -37,6 +15,23 @@ import {
   type ProfitTransfer,
   type RemovedBorrowerTransaction,
 } from './database'
+import {
+  addOwnSavingsContribution,
+  getCurrentUser,
+  getUserProfile,
+  getUserProfiles,
+  inviteMember,
+  isSupabaseConfigured,
+  loadSharedAppData,
+  removeMemberAccount,
+  saveSharedAppData,
+  signInWithPassword,
+  signOut,
+  supabase,
+  verifyPassword,
+  type SharedAppData,
+  type UserProfile,
+} from './supabase'
 import './App.css'
 
 type TabKey = 'overview' | 'savings' | 'loans' | 'profits' | 'data' | 'group-update'
@@ -242,53 +237,14 @@ const getMemberSavingsTransactions = (member: Member): SavingsTransaction[] => [
   })),
 ].sort((first, second) => second.date.localeCompare(first.date))
 
-const syncAccountMembers = (accounts: DatabaseAccount[], currentMembers: Member[]) => {
-  const members = currentMembers.map((member) => ({ ...member }))
-  const excludedSavingsDates = new Set(members.flatMap((member) => member.excludedSavingsDates ?? []))
-  members.forEach((member) => {
-    member.excludedSavingsDates = [...excludedSavingsDates]
-  })
-
-  accounts.forEach((account) => {
-    const normalizedEmail = account.email.trim().toLowerCase()
-    const linkedMember = members.find((member) => member.accountEmail?.toLowerCase() === normalizedEmail)
-    if (linkedMember) return
-
-    const existingMember = members.find((member) =>
-      !member.accountEmail && member.name.trim().toLowerCase() === account.name.trim().toLowerCase(),
-    )
-    if (existingMember) {
-      existingMember.accountEmail = normalizedEmail
-      return
-    }
-
-    const baseName = account.name.trim() || account.email
-    const hasName = (name: string) => members.some((member) => member.name.toLowerCase() === name.toLowerCase())
-    let memberName = baseName
-    if (hasName(memberName)) memberName = `${baseName} (${account.email})`
-    let suffix = 2
-    while (hasName(memberName)) {
-      memberName = `${baseName} (${account.email}, ${suffix})`
-      suffix += 1
-    }
-
-    members.push({
-      name: memberName,
-      accountEmail: normalizedEmail,
-      initialSavings: 0,
-      initialSavingsDate: getLocalDate(),
-      contributions: [],
-      withdrawals: [],
-      adjustments: [],
-      excludedSavingsDates: [...excludedSavingsDates],
-    })
-  })
-
-  const registeredEmails = new Set(accounts.map((account) => account.email.trim().toLowerCase()))
-  return members.filter((member) =>
-    member.accountEmail !== undefined && registeredEmails.has(member.accountEmail.trim().toLowerCase()),
-  )
-}
+const profileToAccount = (profile: UserProfile): DatabaseAccount => ({
+  email: profile.email,
+  name: profile.name,
+  role: profile.role,
+  salt: '',
+  passwordHash: '',
+  createdAt: profile.createdAt,
+})
 
 const summaryCards = [
   { label: 'Available funds', value: '₱32,480', delta: '+₱1,240', tone: 'positive' },
@@ -912,7 +868,7 @@ type SavingsPageProps = {
   onAddSavings: (memberName: string, amount: number, date: string) => void
   onPullOutSavings: (memberName: string, amount: number, date: string, reason: string) => void
   onEditMemberSavings: (memberName: string, amount: number, reason: string, date: string) => void
-  onAddMember: (name: string, initialSavings: number, initialSavingsDate: string, email: string, password: string) => Promise<{ success: boolean; message?: string }>
+  onAddMember: (name: string, initialSavings: number, initialSavingsDate: string, email: string) => Promise<{ success: boolean; message?: string }>
   onDeleteMember: (memberName: string, adminPassword: string) => Promise<{ success: boolean; message?: string }>
   onClearSavingsTransactions: (adminPassword: string, confirmationText: string) => Promise<{ success: boolean; message?: string }>
 }
@@ -1143,7 +1099,6 @@ function SavingsPage({
   const [newMemberInitialSavings, setNewMemberInitialSavings] = useState('0')
   const [newMemberInitialSavingsDate, setNewMemberInitialSavingsDate] = useState(getLocalDate)
   const [newMemberEmail, setNewMemberEmail] = useState('')
-  const [newMemberPassword, setNewMemberPassword] = useState('')
   const [newMemberError, setNewMemberError] = useState('')
   const [isAddingMember, setIsAddingMember] = useState(false)
   const [deletingMemberName, setDeletingMemberName] = useState<string | null>(null)
@@ -1202,15 +1157,15 @@ function SavingsPage({
       setNewMemberError('Choose the initial savings date.')
       return
     }
-    if (!email || !newMemberPassword || newMemberPassword.length < 8) {
-      setNewMemberError('Enter a valid email and a password of at least 8 characters.')
+    if (!email) {
+      setNewMemberError('Enter a valid email address.')
       return
     }
 
     setIsAddingMember(true)
     setNewMemberError('')
     try {
-      const result = await onAddMember(name, initialSavingsCents / 100, newMemberInitialSavingsDate, email, newMemberPassword)
+      const result = await onAddMember(name, initialSavingsCents / 100, newMemberInitialSavingsDate, email)
       if (!result.success) {
         setNewMemberError(result.message ?? 'Could not add this member.')
         return
@@ -1219,7 +1174,6 @@ function SavingsPage({
       setNewMemberInitialSavings('0')
       setNewMemberInitialSavingsDate(getLocalDate())
       setNewMemberEmail('')
-      setNewMemberPassword('')
       setIsAddMemberOpen(false)
     } catch (error) {
       setNewMemberError(error instanceof Error ? error.message : 'Could not add this member.')
@@ -1638,16 +1592,10 @@ function SavingsPage({
                 setNewMemberError('')
               }} />
             </label>
-            <label>
-              Password
-              <input type="password" autoComplete="new-password" minLength={8} required value={newMemberPassword} onChange={(event) => {
-                setNewMemberPassword(event.target.value)
-                setNewMemberError('')
-              }} />
-            </label>
             <button type="submit" className="primary-button" disabled={isAddingMember}>
-              {isAddingMember ? 'Adding member…' : 'Save member'}
+              {isAddingMember ? 'Inviting member…' : 'Invite member'}
             </button>
+            <p className="login-note">Supabase sends the member a secure invite to set their own password.</p>
             {newMemberError && <p className="member-error" role="alert">{newMemberError}</p>}
           </form>
         )}
@@ -4517,19 +4465,18 @@ function App() {
   const [isDarkMode, setIsDarkMode] = useState(false)
   const [isIntroVisible, setIsIntroVisible] = useState(false)
   const [isLoginOpen, setIsLoginOpen] = useState(false)
-  const [isRegisterMode, setIsRegisterMode] = useState(false)
   const [loginMessage, setLoginMessage] = useState('')
-  const [members, setMembers] = useState<Member[]>(loadSavedMembers)
-  const [deletedSavingsTransactions, setDeletedSavingsTransactions] = useState<DeletedSavingsTransaction[]>(loadSavedDeletedSavingsTransactions)
-  const [deletedProfitTransactions, setDeletedProfitTransactions] = useState<DeletedProfitTransaction[]>(loadSavedDeletedProfitTransactions)
-  const [deletedLoans, setDeletedLoans] = useState<DeletedLoanRecord[]>(loadSavedDeletedLoans)
+  const [members, setMembers] = useState<Member[]>([])
+  const [deletedSavingsTransactions, setDeletedSavingsTransactions] = useState<DeletedSavingsTransaction[]>([])
+  const [deletedProfitTransactions, setDeletedProfitTransactions] = useState<DeletedProfitTransaction[]>([])
+  const [deletedLoans, setDeletedLoans] = useState<DeletedLoanRecord[]>([])
   const [accounts, setAccounts] = useState<DatabaseAccount[]>([])
   const [borrowers, setBorrowers] = useState<Borrower[]>([])
   const [removedBorrowerTransactions, setRemovedBorrowerTransactions] = useState<RemovedBorrowerTransaction[]>([])
   const [profitTransfers, setProfitTransfers] = useState<ProfitTransfer[]>([])
-  const [otherProfits, setOtherProfits] = useState<OtherProfit[]>(loadSavedOtherProfits)
-  const [profitCashouts, setProfitCashouts] = useState<ProfitCashout[]>(loadSavedProfitCashouts)
-  const [undoTransactions, setUndoTransactions] = useState<AppUndoTransaction[]>(loadSavedUndoTransactions)
+  const [otherProfits, setOtherProfits] = useState<OtherProfit[]>([])
+  const [profitCashouts, setProfitCashouts] = useState<ProfitCashout[]>([])
+  const [undoTransactions, setUndoTransactions] = useState<AppUndoTransaction[]>([])
   const [lastTransactionUndo, setLastTransactionUndo] = useState<{
     label: string
     snapshot: TransactionUndoSnapshot
@@ -4542,25 +4489,17 @@ function App() {
   const [signedInEmail, setSignedInEmail] = useState('')
   const [signedInRole, setSignedInRole] = useState<AccountRole | null>(null)
   const [selectedMember, setSelectedMember] = useState('all')
-  const [databaseMessage, setDatabaseMessage] = useState('Loading saved data…')
-  const [isDatabaseConnecting, setIsDatabaseConnecting] = useState(false)
+  const [databaseMessage, setDatabaseMessage] = useState('Checking Supabase connection…')
+  const [isSharedDataLoaded, setIsSharedDataLoaded] = useState(false)
+  const [isMigratingData, setIsMigratingData] = useState(false)
+  const [isInvitingImportedMembers, setIsInvitingImportedMembers] = useState(false)
+  const [legacyMemberInvitations, setLegacyMemberInvitations] = useState<Array<{ email: string; name: string }>>([])
+  const [needsDataMigration, setNeedsDataMigration] = useState(false)
   const [canUndoPreviousAction, setCanUndoPreviousAction] = useState(false)
   const [isUndoDialogOpen, setIsUndoDialogOpen] = useState(false)
   const [undoPassword, setUndoPassword] = useState('')
   const [undoError, setUndoError] = useState('')
   const [isUndoingPreviousAction, setIsUndoingPreviousAction] = useState(false)
-  const [canChooseDatabaseFolder, setCanChooseDatabaseFolder] = useState(supportsDatabaseFolder)
-  const databaseDirectory = useRef<DatabaseDirectoryHandle | null>(null)
-  const initialMembers = useRef(members)
-  const initialDeletedSavingsTransactions = useRef(deletedSavingsTransactions)
-  const initialDeletedProfitTransactions = useRef(deletedProfitTransactions)
-  const initialDeletedLoans = useRef(deletedLoans)
-  const initialAccounts = useRef(accounts)
-  const initialBorrowers = useRef(borrowers)
-  const initialRemovedBorrowerTransactions = useRef(removedBorrowerTransactions)
-  const initialProfitTransfers = useRef(profitTransfers)
-  const initialOtherProfits = useRef(otherProfits)
-  const initialProfitCashouts = useRef(profitCashouts)
   const previousAppData = useRef<AppDataSnapshot | null>(null)
   const undoableAppData = useRef<AppDataSnapshot | null>(null)
   const undoIdentity = useRef('')
@@ -4744,167 +4683,167 @@ function App() {
       deletedLoans,
     ])
 
-    useEffect(() => {
-    let isActive = true
+  const loadWorkspace = async (userId: string) => {
+    const [profile, profiles, appData] = await Promise.all([
+      getUserProfile(userId),
+      getUserProfiles(),
+      loadSharedAppData(),
+    ])
+    const savedAccounts = profiles.map(profileToAccount)
+    setAccounts(savedAccounts)
+    setSignedInUser(profile.name)
+    setSignedInEmail(profile.email)
+    setSignedInRole(profile.role)
+    setLastTransactionUndo(null)
 
-    const restoreDatabase = async () => {
-      if (!supportsDatabaseFolder()) {
-        setCanChooseDatabaseFolder(false)
-        setDatabaseMessage('Your data is saved on this device. Folder-based Excel sync requires Chrome or Edge.')
+    if (appData) {
+      setMembers(appData.members ?? [])
+      setBorrowers(appData.borrowers ?? [])
+      setRemovedBorrowerTransactions(appData.removedBorrowerTransactions ?? [])
+      setProfitTransfers(appData.profitTransfers ?? [])
+      setOtherProfits(appData.otherProfits ?? [])
+      setProfitCashouts(appData.profitCashouts ?? [])
+      setDeletedSavingsTransactions(appData.deletedSavingsTransactions ?? [])
+      setDeletedProfitTransactions(appData.deletedProfitTransactions ?? [])
+      setDeletedLoans(appData.deletedLoans ?? [])
+      setUndoTransactions(appData.undoTransactions ?? [])
+      setIsSharedDataLoaded(true)
+      setNeedsDataMigration(false)
+      setLegacyMemberInvitations([])
+      setDatabaseMessage('Supabase database connected.')
+    } else {
+      setIsSharedDataLoaded(false)
+      setNeedsDataMigration(true)
+      setDatabaseMessage(profile.role === 'admin'
+        ? 'Supabase is connected. Import your existing Excel workbook to initialize the shared data.'
+        : 'Supabase is connected, but the administrator has not imported the shared data yet.')
+      if (profile.role === 'admin') setIsLoginOpen(true)
+    }
+  }
+
+  useEffect(() => {
+    let isActive = true
+    const restoreSession = async () => {
+      if (!isSupabaseConfigured) {
+        setDatabaseMessage('Set the Supabase project URL and public key in .env.local to connect.')
         return
       }
-
       try {
-        const directory = await loadSavedDirectory()
-        if (!isActive) return
-        if (!directory) {
-          setDatabaseMessage('Your data is saved on this device. Choose a folder to create an Excel database.')
-          return
-        }
-
-        databaseDirectory.current = directory
-        const permission = await directory.queryPermission({ mode: 'readwrite' })
-        if (!isActive) return
-        if (permission !== 'granted') {
-          setDatabaseMessage(`Excel database folder: ${directory.name}. Select the folder again to reconnect.`)
-          return
-        }
-
-        const workbookData = await readWorkbookData(directory)
-        if (!isActive) return
-        if (workbookData) {
-          setLastTransactionUndo(null)
-          setMembers(syncAccountMembers(workbookData.accounts, workbookData.members))
-          setDeletedSavingsTransactions(workbookData.deletedSavingsTransactions.length > 0
-            ? workbookData.deletedSavingsTransactions
-            : initialDeletedSavingsTransactions.current)
-          setAccounts(workbookData.accounts)
-          setBorrowers(workbookData.borrowers)
-          setRemovedBorrowerTransactions(workbookData.removedBorrowerTransactions)
-          setProfitTransfers(workbookData.profitTransfers)
-          setOtherProfits(workbookData.otherProfits ?? initialOtherProfits.current)
-          setProfitCashouts(workbookData.profitCashouts)
-          setDeletedProfitTransactions(workbookData.deletedProfitTransactions.length > 0
-            ? workbookData.deletedProfitTransactions
-            : initialDeletedProfitTransactions.current)
-          setDeletedLoans(workbookData.deletedLoans.length > 0
-            ? workbookData.deletedLoans
-            : initialDeletedLoans.current)
-        } else {
-          await writeWorkbookData(directory, initialMembers.current, initialAccounts.current, initialBorrowers.current, initialRemovedBorrowerTransactions.current, initialProfitTransfers.current, initialProfitCashouts.current, initialDeletedSavingsTransactions.current, initialDeletedProfitTransactions.current, initialDeletedLoans.current, initialOtherProfits.current)
-        }
-        setDatabaseMessage(`Excel database connected: ${directory.name}`)
+        const user = await getCurrentUser()
+        if (isActive && user) await loadWorkspace(user.id)
+        else if (isActive) setDatabaseMessage('Sign in to load your Supabase data.')
       } catch (error) {
-        if (!isActive) return
-        setDatabaseMessage(`Saved data is safe on this device. Excel database could not be opened: ${error instanceof Error ? error.message : 'Unknown error'}`)
+        if (isActive) setDatabaseMessage(`Could not connect to Supabase: ${error instanceof Error ? error.message : 'Unknown error'}`)
       }
     }
 
-    void restoreDatabase()
+    void restoreSession()
+    const authSubscription = supabase?.auth.onAuthStateChange((event, session) => {
+      if (!isActive) return
+      if (event === 'SIGNED_OUT' || !session) {
+        setSignedInUser('')
+        setSignedInEmail('')
+        setSignedInRole(null)
+        setIsSharedDataLoaded(false)
+      } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        void Promise.resolve().then(() => loadWorkspace(session.user.id)).catch((error: unknown) => {
+          setDatabaseMessage(`Could not load Supabase data: ${error instanceof Error ? error.message : 'Unknown error'}`)
+        })
+      }
+    }).data.subscription
     return () => {
       isActive = false
+      authSubscription?.unsubscribe()
     }
   }, [])
 
   useEffect(() => {
-    saveMembersLocally(members)
-    saveProfitCashoutsLocally(profitCashouts)
-    saveOtherProfitsLocally(otherProfits)
-    saveDeletedSavingsTransactionsLocally(deletedSavingsTransactions)
-    saveDeletedProfitTransactionsLocally(deletedProfitTransactions)
-    saveDeletedLoansLocally(deletedLoans)
-    saveUndoTransactionsLocally(undoTransactions)
-    const directory = databaseDirectory.current
-    if (!directory) return
+    if (!isSharedDataLoaded || signedInRole !== 'admin') return
 
     let isActive = true
-    const syncWorkbook = async () => {
+    const state: SharedAppData = {
+      members,
+      borrowers,
+      removedBorrowerTransactions,
+      profitTransfers,
+      otherProfits,
+      profitCashouts,
+      deletedSavingsTransactions,
+      deletedProfitTransactions,
+      deletedLoans,
+      undoTransactions,
+    }
+    const syncSupabase = async () => {
       try {
-        const permission = await directory.queryPermission({ mode: 'readwrite' })
-        if (!isActive) return
-        if (permission !== 'granted') {
-          setDatabaseMessage(`Your data is safe on this device. Reconnect the Excel database folder "${directory.name}" to resume syncing.`)
-          return
-        }
-
-        setDatabaseMessage(`Saving Excel database: ${directory.name}…`)
-        await writeWorkbookData(directory, members, accounts, borrowers, removedBorrowerTransactions, profitTransfers, profitCashouts, deletedSavingsTransactions, deletedProfitTransactions, deletedLoans, otherProfits, undoTransactions)
-        if (isActive) setDatabaseMessage(`Excel database connected: ${directory.name}`)
+        setDatabaseMessage('Saving to Supabase…')
+        await saveSharedAppData(state)
+        if (isActive) setDatabaseMessage('Supabase database connected.')
       } catch (error) {
-        if (!isActive) return
-        const message = error instanceof Error ? error.message : 'Unknown error'
-        if (message.includes('not allowed by the user agent') || message.includes('current context')) {
-          setDatabaseMessage(`Your data is safe on this device. Reconnect the Excel database folder "${directory.name}" to grant access again.`)
-          return
+        if (isActive) {
+          setDatabaseMessage(`Supabase save failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
         }
-        setDatabaseMessage(`Saved data is safe on this device. Excel sync failed: ${message}`)
       }
     }
-
-    void syncWorkbook()
-
+    void syncSupabase()
     return () => {
       isActive = false
     }
-  }, [members, accounts, borrowers, removedBorrowerTransactions, profitTransfers, profitCashouts, deletedSavingsTransactions, deletedProfitTransactions, deletedLoans, otherProfits, undoTransactions])
+  }, [members, borrowers, removedBorrowerTransactions, profitTransfers, otherProfits, profitCashouts, deletedSavingsTransactions, deletedProfitTransactions, deletedLoans, undoTransactions, isSharedDataLoaded, signedInRole])
 
-  const handleChooseDatabaseFolder = async () => {
-    setIsDatabaseConnecting(true)
+  const handleExcelMigration = async (file: File) => {
+    if (signedInRole !== 'admin' || isSharedDataLoaded) return
+    setIsMigratingData(true)
     try {
-      const directory = await chooseDatabaseDirectory()
-      const workbookData = await readWorkbookData(directory)
-      let connectedMembers = members
-      let connectedAccounts = accounts
-      let connectedBorrowers = borrowers
-      let connectedRemovedBorrowerTransactions = removedBorrowerTransactions
-      let connectedProfitTransfers = profitTransfers
-      let connectedOtherProfits = otherProfits
-      let connectedProfitCashouts = profitCashouts
-      let connectedDeletedSavingsTransactions = deletedSavingsTransactions
-      let connectedDeletedProfitTransactions = deletedProfitTransactions
-      let connectedDeletedLoans = deletedLoans
-      if (workbookData) {
-        connectedMembers = syncAccountMembers(workbookData.accounts, workbookData.members)
-        connectedAccounts = workbookData.accounts
-        connectedBorrowers = workbookData.borrowers
-        connectedRemovedBorrowerTransactions = workbookData.removedBorrowerTransactions
-        connectedProfitTransfers = workbookData.profitTransfers
-        connectedOtherProfits = workbookData.otherProfits ?? otherProfits
-        connectedProfitCashouts = workbookData.profitCashouts
-        connectedDeletedSavingsTransactions = workbookData.deletedSavingsTransactions.length > 0
-          ? workbookData.deletedSavingsTransactions
-          : deletedSavingsTransactions
-        connectedDeletedProfitTransactions = workbookData.deletedProfitTransactions.length > 0
-          ? workbookData.deletedProfitTransactions
-          : deletedProfitTransactions
-        connectedDeletedLoans = workbookData.deletedLoans.length > 0
-          ? workbookData.deletedLoans
-          : deletedLoans
-      } else {
-        await writeWorkbookData(directory, connectedMembers, connectedAccounts, connectedBorrowers, connectedRemovedBorrowerTransactions, connectedProfitTransfers, connectedProfitCashouts, connectedDeletedSavingsTransactions, connectedDeletedProfitTransactions, connectedDeletedLoans, connectedOtherProfits)
-      }
-      await saveDirectory(directory)
-      databaseDirectory.current = directory
+      const workbookData = await readWorkbookFile(file)
+      if (!workbookData) throw new Error('The selected workbook could not be read.')
+      setMembers(workbookData.members)
+      setBorrowers(workbookData.borrowers)
+      setRemovedBorrowerTransactions(workbookData.removedBorrowerTransactions)
+      setProfitTransfers(workbookData.profitTransfers)
+      setOtherProfits(workbookData.otherProfits ?? [])
+      setProfitCashouts(workbookData.profitCashouts)
+      setDeletedSavingsTransactions(workbookData.deletedSavingsTransactions)
+      setDeletedProfitTransactions(workbookData.deletedProfitTransactions)
+      setDeletedLoans(workbookData.deletedLoans)
+      setUndoTransactions(workbookData.undoTransactions)
+      setLegacyMemberInvitations(workbookData.accounts
+        .filter((account) => account.role === 'member' && account.email.trim())
+        .map(({ email, name }) => ({ email: email.trim().toLowerCase(), name })))
+      setIsSharedDataLoaded(true)
+      setNeedsDataMigration(false)
       setLastTransactionUndo(null)
-      setMembers(connectedMembers)
-      setAccounts(connectedAccounts)
-      setBorrowers(connectedBorrowers)
-      setRemovedBorrowerTransactions(connectedRemovedBorrowerTransactions)
-      setProfitTransfers(connectedProfitTransfers)
-      setOtherProfits(connectedOtherProfits)
-      setProfitCashouts(connectedProfitCashouts)
-      setDeletedSavingsTransactions(connectedDeletedSavingsTransactions)
-      setDeletedProfitTransactions(connectedDeletedProfitTransactions)
-      setDeletedLoans(connectedDeletedLoans)
-      setDatabaseMessage(`Excel database connected: ${directory.name}`)
+      setDatabaseMessage('Excel data imported. Saving the migrated data to Supabase…')
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        setDatabaseMessage('Folder selection cancelled. Your data remains saved on this device.')
-      } else {
-        setDatabaseMessage(`Saved data is safe on this device. Excel database could not be connected: ${error instanceof Error ? error.message : 'Unknown error'}`)
-      }
+      setDatabaseMessage(`Excel import failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
     } finally {
-      setIsDatabaseConnecting(false)
+      setIsMigratingData(false)
+    }
+  }
+
+  const inviteImportedMembers = async () => {
+    if (signedInRole !== 'admin' || legacyMemberInvitations.length === 0) return
+    setIsInvitingImportedMembers(true)
+    let completedEmails: string[] = []
+    try {
+      for (const account of legacyMemberInvitations) {
+        const alreadyRegistered = accounts.some((profile) =>
+          profile.email.trim().toLowerCase() === account.email,
+        )
+        if (!alreadyRegistered) await inviteMember(account.email, account.name)
+        completedEmails = [...completedEmails, account.email]
+      }
+      setLegacyMemberInvitations((currentAccounts) =>
+        currentAccounts.filter((account) => !completedEmails.includes(account.email)),
+      )
+      setAccounts((await getUserProfiles()).map(profileToAccount))
+      setDatabaseMessage(`Sent ${completedEmails.length} member invitation(s).`)
+    } catch (error) {
+      setLegacyMemberInvitations((currentAccounts) =>
+        currentAccounts.filter((account) => !completedEmails.includes(account.email)),
+      )
+      setDatabaseMessage(`Invited ${completedEmails.length} member(s); invitation failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
+    } finally {
+      setIsInvitingImportedMembers(false)
     }
   }
 
@@ -4914,127 +4853,29 @@ function App() {
     const formData = new FormData(form)
     const email = String(formData.get('email') ?? '').trim().toLowerCase()
     const password = String(formData.get('password') ?? '')
-    const name = String(formData.get('name') ?? '').trim()
-    const startingSavings = Number(formData.get('initialSavings') ?? 0)
-    setLoginMessage('Checking the Excel database…')
+    setLoginMessage('Signing in to Supabase…')
 
     try {
-      const directory = databaseDirectory.current
-      if (!directory) {
-        throw new Error('Choose the database folder above before registering or signing in.')
+      if (!isSupabaseConfigured) {
+        throw new Error('Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.local first.')
       }
 
-      const permission = await directory.queryPermission({ mode: 'readwrite' })
-      if (permission !== 'granted') {
-        throw new Error('Database folder access has expired. Choose or change the database folder above, then try again.')
-      }
-
-      const workbookData = await readWorkbookData(directory)
-      const savedMembers = workbookData?.members ?? members
-      const savedAccounts = workbookData?.accounts ?? accounts
-      const savedBorrowers = workbookData?.borrowers ?? borrowers
-      const savedRemovedBorrowerTransactions = workbookData?.removedBorrowerTransactions ?? removedBorrowerTransactions
-      const savedProfitTransfers = workbookData?.profitTransfers ?? profitTransfers
-      const savedOtherProfits = workbookData?.otherProfits ?? otherProfits
-      const savedProfitCashouts = workbookData?.profitCashouts ?? profitCashouts
-      const savedDeletedSavingsTransactions = workbookData?.deletedSavingsTransactions.length
-        ? workbookData.deletedSavingsTransactions
-        : deletedSavingsTransactions
-      const savedDeletedProfitTransactions = workbookData?.deletedProfitTransactions.length
-        ? workbookData.deletedProfitTransactions
-        : deletedProfitTransactions
-      const savedDeletedLoans = workbookData?.deletedLoans.length
-        ? workbookData.deletedLoans
-        : deletedLoans
-      databaseDirectory.current = directory
-      await saveDirectory(directory)
-
-      if (isRegisterMode) {
-        if (!Number.isFinite(startingSavings) || startingSavings < 0) {
-          throw new Error('Enter an initial savings amount of zero or more.')
-        }
-        if (savedAccounts.some((account) => account.email === email)) {
-          throw new Error('An account with that email already exists.')
-        }
-
-        const { salt, passwordHash } = await createPasswordHash(password)
-        const role: AccountRole = savedAccounts.length === 0 ? 'admin' : 'member'
-        const account: DatabaseAccount = {
-          email,
-          name,
-          role,
-          salt,
-          passwordHash,
-          createdAt: new Date().toISOString(),
-        }
-        const updatedAccounts = [...savedAccounts, account]
-        const updatedMembers = syncAccountMembers(updatedAccounts, savedMembers)
-        const accountMember = updatedMembers.find((member) => member.accountEmail === email)
-        if (accountMember && startingSavings > 0) {
-          const today = getLocalDate()
-          const hasExistingSavings = accountMember.initialSavings > 0
-            || accountMember.contributions.length > 0
-            || accountMember.withdrawals.length > 0
-          if (hasExistingSavings) {
-            accountMember.contributions.push({ amount: startingSavings, date: today })
-          } else {
-            accountMember.initialSavings = startingSavings
-            accountMember.initialSavingsDate = today
-          }
-        }
-        await writeWorkbookData(directory, updatedMembers, updatedAccounts, savedBorrowers, savedRemovedBorrowerTransactions, savedProfitTransfers, savedProfitCashouts, savedDeletedSavingsTransactions, savedDeletedProfitTransactions, savedDeletedLoans, savedOtherProfits)
-        setMembers(updatedMembers)
-        setAccounts(updatedAccounts)
-        setBorrowers(savedBorrowers)
-        setRemovedBorrowerTransactions(savedRemovedBorrowerTransactions)
-        setProfitTransfers(savedProfitTransfers)
-        setOtherProfits(savedOtherProfits)
-        setProfitCashouts(savedProfitCashouts)
-        setDeletedSavingsTransactions(savedDeletedSavingsTransactions)
-        setDeletedProfitTransactions(savedDeletedProfitTransactions)
-        setDeletedLoans(savedDeletedLoans)
-        setDatabaseMessage(`Excel database connected: ${directory.name}`)
-        setSignedInUser(account.name)
-        setSignedInEmail(account.email)
-        setSignedInRole(account.role)
-      } else {
-        const account = savedAccounts.find((savedAccount) => savedAccount.email === email)
-        if (!account || !(await verifyPassword(password, account))) {
-          throw new Error('Email or password is incorrect.')
-        }
-        setMembers(syncAccountMembers(savedAccounts, savedMembers))
-        setAccounts(savedAccounts)
-        setBorrowers(savedBorrowers)
-        setRemovedBorrowerTransactions(savedRemovedBorrowerTransactions)
-        setProfitTransfers(savedProfitTransfers)
-        setOtherProfits(savedOtherProfits)
-        setProfitCashouts(savedProfitCashouts)
-        setDeletedSavingsTransactions(savedDeletedSavingsTransactions)
-        setDeletedProfitTransactions(savedDeletedProfitTransactions)
-        setDeletedLoans(savedDeletedLoans)
-        setSignedInUser(account.name)
-        setSignedInEmail(account.email)
-        setSignedInRole(account.role)
-      }
-
-      setLastTransactionUndo(null)
-      setActiveTab('overview')
+      const { user } = await signInWithPassword(email, password)
+      await loadWorkspace(user.id)
       setLoginMessage('')
       setIsLoginOpen(false)
+      setActiveTab('overview')
       setIsIntroVisible(!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      setLastTransactionUndo(null)
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        setLoginMessage('Folder selection cancelled. Choose a database folder to continue registering or signing in.')
-      } else {
-        setLoginMessage(error instanceof Error ? error.message : 'Could not access the Excel database.')
-      }
+      setLoginMessage(error instanceof Error ? error.message : 'Could not access Supabase.')
     } finally {
       const passwordInput = form.elements.namedItem('password')
       if (passwordInput instanceof HTMLInputElement) passwordInput.value = ''
     }
   }
 
-  const addSavings = (
+  const addSavings = async (
     memberName: string,
     amount: number,
     date: string,
@@ -5048,6 +4889,14 @@ function App() {
         && member.accountEmail?.trim().toLowerCase() === signedInEmail.trim().toLowerCase())
     const member = members.find((candidate) => candidate.name === memberName)
     if (!member || !canEditMemberSavings(member) || !Number.isFinite(amount) || amount <= 0 || !date) return
+    if (signedInRole === 'member') {
+      try {
+        await addOwnSavingsContribution(memberName, amount, date, signedInUser || undefined, source)
+      } catch (error) {
+        setDatabaseMessage(`Could not save your contribution: ${error instanceof Error ? error.message : 'Unknown error'}`)
+        return
+      }
+    }
     if (shouldRememberUndo) rememberTransactionUndo(source ? 'profit added to savings' : 'savings contribution')
     setMembers((currentMembers) =>
       currentMembers.map((member) =>
@@ -5080,42 +4929,23 @@ function App() {
     initialSavings: number,
     initialSavingsDate: string,
     email: string,
-    password: string,
   ) => {
     if (signedInRole !== 'admin') {
       return { success: false, message: 'Only an admin can add a member account.' }
     }
     const normalizedEmail = email.trim().toLowerCase()
     const normalizedName = name.trim()
-    if (!normalizedName || !normalizedEmail || password.length < 8
+    if (!normalizedName || !normalizedEmail
       || !Number.isFinite(initialSavings) || initialSavings < 0 || !initialSavingsDate) {
-      return { success: false, message: 'Enter valid member details and a password of at least 8 characters.' }
-    }
-    if (accounts.some((account) => account.email.trim().toLowerCase() === normalizedEmail)) {
-      return { success: false, message: 'An account with that email already exists.' }
+      return { success: false, message: 'Enter valid member details.' }
     }
     if (members.some((member) => member.name.trim().toLowerCase() === normalizedName.toLowerCase())) {
       return { success: false, message: 'A member with that name already exists.' }
     }
-    const directory = databaseDirectory.current
-    if (!directory) {
-      return { success: false, message: 'Connect the Excel database folder before adding a member.' }
-    }
-
-    const permission = await directory.queryPermission({ mode: 'readwrite' })
-    if (permission !== 'granted') {
-      return { success: false, message: 'Reconnect the Excel database folder before adding a member.' }
-    }
-
-    const { salt, passwordHash } = await createPasswordHash(password)
-    const account: DatabaseAccount = {
-      email: normalizedEmail,
-      name: normalizedName,
-      role: 'member',
-      salt,
-      passwordHash,
-      createdAt: new Date().toISOString(),
-    }
+    const existingAccount = accounts.find((account) =>
+      account.email.trim().toLowerCase() === normalizedEmail,
+    )
+    if (!existingAccount) await inviteMember(normalizedEmail, normalizedName)
     const member: Member = {
       name: normalizedName,
       accountEmail: normalizedEmail,
@@ -5127,25 +4957,34 @@ function App() {
       excludedSavingsDates: [...new Set(members.flatMap((existingMember) => existingMember.excludedSavingsDates ?? []))],
     }
     const updatedMembers = [...members, member]
-    const updatedAccounts = [...accounts, account]
-    await writeWorkbookData(
-      directory,
-      updatedMembers,
-      updatedAccounts,
+    const updatedAccounts = existingAccount ? accounts : [...accounts, {
+      email: normalizedEmail,
+      name: normalizedName,
+      role: 'member' as const,
+      salt: '',
+      passwordHash: '',
+      createdAt: new Date().toISOString(),
+    }]
+    if (!isSharedDataLoaded) return { success: false, message: 'Import the shared workbook before adding members.' }
+    await saveSharedAppData({
+      members: updatedMembers,
       borrowers,
       removedBorrowerTransactions,
       profitTransfers,
+      otherProfits,
       profitCashouts,
       deletedSavingsTransactions,
       deletedProfitTransactions,
       deletedLoans,
-      otherProfits,
-    )
+      undoTransactions,
+    })
     setMembers(updatedMembers)
     setAccounts(updatedAccounts)
     if (initialSavings > 0) rememberTransactionUndo('new member savings')
     else setLastTransactionUndo(null)
-    setDatabaseMessage(`Excel database connected: ${directory.name}`)
+    setDatabaseMessage(existingAccount
+      ? 'Member linked to the existing Supabase account.'
+      : 'Member invite sent and account linked.')
     return { success: true }
   }
 
@@ -5396,14 +5235,13 @@ function App() {
     if (linkedAccount?.email.trim().toLowerCase() === adminAccount.email.trim().toLowerCase()) {
       return { success: false, message: 'You cannot delete the currently signed-in admin account.' }
     }
+    if (linkedAccount) await removeMemberAccount(linkedAccount.email)
 
     setLastTransactionUndo(null)
     setMembers((currentMembers) => currentMembers.filter((member) => member.name !== memberName))
-    if (linkedAccount) {
-      setAccounts((currentAccounts) => currentAccounts.filter((account) =>
-        account.email.trim().toLowerCase() !== linkedAccount.email.trim().toLowerCase(),
-      ))
-    }
+    if (linkedAccount) setAccounts((currentAccounts) => currentAccounts.filter((account) =>
+      account.email.trim().toLowerCase() !== linkedAccount.email.trim().toLowerCase(),
+    ))
     if (selectedMember === memberName) setSelectedMember('all')
     return { success: true }
   }
@@ -6162,15 +6000,15 @@ function App() {
                 className="login-button"
                 onClick={() => {
                   if (!window.confirm('Are you sure you want to sign out?')) return
-                  setSignedInUser('')
-                  setSignedInEmail('')
-                  setSignedInRole(null)
-                  setLastTransactionUndo(null)
-                  setIsUndoPasswordOpen(false)
-                  setUndoAdminPassword('')
-                  setUndoPasswordError('')
-                  setLoginMessage('')
-                  setIsRegisterMode(false)
+                  void signOut().then(() => {
+                    setLastTransactionUndo(null)
+                    setIsUndoPasswordOpen(false)
+                    setUndoAdminPassword('')
+                    setUndoPasswordError('')
+                    setLoginMessage('')
+                  }).catch((error: unknown) => {
+                    setDatabaseMessage(`Could not sign out: ${error instanceof Error ? error.message : 'Unknown error'}`)
+                  })
                 }}
               >
                 Sign out ({signedInUser})
@@ -6210,7 +6048,7 @@ function App() {
             <div className="login-dialog-header">
               <div>
                 <p className="eyebrow">Funds Organizer</p>
-                <h2 id="login-title">{isRegisterMode ? 'Create account' : 'Log in'}</h2>
+                <h2 id="login-title">Log in</h2>
               </div>
               {signedInUser && (
                 <button
@@ -6226,13 +6064,40 @@ function App() {
             {!signedInUser && (
               <div className="login-database-setup">
                 <p className="login-note">{databaseMessage}</p>
+              </div>
+            )}
+            {signedInRole === 'admin' && needsDataMigration && (
+              <div className="login-database-setup">
+                <p className="login-note">
+                  Import the existing Excel workbook once. Its account passwords cannot be migrated; users will set Supabase passwords.
+                </p>
+                <label>
+                  Select Excel workbook
+                  <input
+                    type="file"
+                    accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    disabled={isMigratingData}
+                    onChange={(event) => {
+                      const file = event.currentTarget.files?.[0]
+                      if (file) void handleExcelMigration(file)
+                      event.currentTarget.value = ''
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+            {signedInRole === 'admin' && legacyMemberInvitations.length > 0 && (
+              <div className="login-database-setup">
+                <p className="login-note">
+                  {legacyMemberInvitations.length} existing member account(s) can be invited to set a new Supabase password.
+                </p>
                 <button
                   type="button"
                   className="secondary-button"
-                  disabled={isDatabaseConnecting || !canChooseDatabaseFolder}
-                  onClick={() => void handleChooseDatabaseFolder()}
+                  disabled={isInvitingImportedMembers}
+                  onClick={() => void inviteImportedMembers()}
                 >
-                  {isDatabaseConnecting ? 'Connecting…' : 'Choose or change database folder'}
+                  {isInvitingImportedMembers ? 'Sending invitations…' : 'Invite existing members'}
                 </button>
               </div>
             )}
@@ -6240,68 +6105,26 @@ function App() {
               className="login-form"
               onSubmit={(event) => void handleAuthSubmit(event)}
             >
-              {isRegisterMode && (
-                <>
-                  <label>
-                    Full name
-                    <input type="text" name="name" autoComplete="name" required autoFocus />
-                  </label>
-                  {accounts.length === 0 && (
-                    <label>
-                      Initial savings (PHP)
-                      <input
-                        type="number"
-                        name="initialSavings"
-                        min="0"
-                        step="any"
-                        defaultValue="0"
-                        required
-                      />
-                    </label>
-                  )}
-                  <label>
-                    Account role
-                    <select value={accounts.length === 0 ? 'admin' : 'member'} disabled>
-                      <option value="admin">Administrator</option>
-                      <option value="member">Member</option>
-                    </select>
-                  </label>
-                  <p className="login-note">
-                    The first account in this database is the administrator. Later accounts are members.
-                  </p>
-                </>
-              )}
               <label>
                 Email address
-                <input type="email" name="email" autoComplete="email" required autoFocus={!isRegisterMode} />
+                <input type="email" name="email" autoComplete="email" required autoFocus />
               </label>
               <label>
                 Password
                 <input
                   type="password"
                   name="password"
-                  autoComplete={isRegisterMode ? 'new-password' : 'current-password'}
-                  minLength={isRegisterMode ? 8 : undefined}
+                  autoComplete="current-password"
                   required
                 />
               </label>
               <button type="submit" className="primary-button">
-                {isRegisterMode ? 'Create account' : 'Sign in'}
+                Sign in
               </button>
               <p className="login-note" role="status">
-                {loginMessage || 'Accounts are checked and stored in the selected Excel database.'}
-              </p>
-              <p className="login-switch">
-                {isRegisterMode ? 'Already have an account?' : 'New here?'}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsRegisterMode((isRegistering) => !isRegistering)
-                    setLoginMessage('')
-                  }}
-                >
-                  {isRegisterMode ? 'Log in' : 'Register'}
-                </button>
+                {loginMessage || (isSupabaseConfigured
+                  ? 'Use the email and password from your Supabase invitation.'
+                  : 'Configure the Supabase project URL and public key in .env.local.')}
               </p>
             </form>
             </section>
