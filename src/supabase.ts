@@ -66,6 +66,11 @@ export const signOut = async () => {
   if (error) throw error
 }
 
+export const updatePassword = async (password: string) => {
+  const { error } = await requireSupabase().auth.updateUser({ password })
+  if (error) throw error
+}
+
 export const getCurrentUser = async () => {
   const { data, error } = await requireSupabase().auth.getUser()
   if (error) throw error

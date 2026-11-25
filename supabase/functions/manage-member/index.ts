@@ -13,6 +13,7 @@ Deno.serve(async (request: Request) => {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')
   const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
+  const inviteRedirectUrl = Deno.env.get('INVITE_REDIRECT_URL')
   const authorization = request.headers.get('Authorization')
   if (!supabaseUrl || !anonKey || !serviceRoleKey || !authorization) {
     return json({ success: false, message: 'The member-management function is not configured.' }, 500)
@@ -51,6 +52,9 @@ Deno.serve(async (request: Request) => {
   if (payload.action === 'invite') {
     const name = payload.name?.trim()
     if (!name) return json({ success: false, message: 'Enter the member name.' }, 400)
+    if (!inviteRedirectUrl) {
+      return json({ success: false, message: 'Set the INVITE_REDIRECT_URL function secret before sending invites.' }, 500)
+    }
     let page = 1
     while (true) {
       const { data, error } = await adminClient.auth.admin.listUsers({ page, perPage: 200 })
@@ -63,6 +67,7 @@ Deno.serve(async (request: Request) => {
     }
     const { error } = await adminClient.auth.admin.inviteUserByEmail(email, {
       data: { name },
+      redirectTo: inviteRedirectUrl,
     })
     if (error) return json({ success: false, message: error.message }, 400)
     return json({ success: true })

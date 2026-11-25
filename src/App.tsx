@@ -28,6 +28,7 @@ import {
   signInWithPassword,
   signOut,
   supabase,
+  updatePassword,
   verifyPassword,
   type SharedAppData,
   type UserProfile,
@@ -4464,7 +4465,11 @@ function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('overview')
   const [isDarkMode, setIsDarkMode] = useState(false)
   const [isIntroVisible, setIsIntroVisible] = useState(false)
-  const [isLoginOpen, setIsLoginOpen] = useState(false)
+  const [isPasswordSetup, setIsPasswordSetup] = useState(() =>
+    new URLSearchParams(window.location.search).get('invite') === '1'
+      || /type=(invite|recovery)/.test(window.location.hash),
+  )
+  const [isLoginOpen, setIsLoginOpen] = useState(isPasswordSetup)
   const [loginMessage, setLoginMessage] = useState('')
   const [members, setMembers] = useState<Member[]>([])
   const [deletedSavingsTransactions, setDeletedSavingsTransactions] = useState<DeletedSavingsTransaction[]>([])
@@ -4683,7 +4688,7 @@ function App() {
       deletedLoans,
     ])
 
-  const loadWorkspace = async (userId: string) => {
+  const loadWorkspace = async (userId: string): Promise<boolean> => {
     const [profile, profiles, appData] = await Promise.all([
       getUserProfile(userId),
       getUserProfiles(),
@@ -4711,13 +4716,15 @@ function App() {
       setNeedsDataMigration(false)
       setLegacyMemberInvitations([])
       setDatabaseMessage('Supabase database connected.')
+      return true
     } else {
       setIsSharedDataLoaded(false)
       setNeedsDataMigration(true)
       setDatabaseMessage(profile.role === 'admin'
         ? 'Supabase is connected. Import your existing Excel workbook to initialize the shared data.'
         : 'Supabase is connected, but the administrator has not imported the shared data yet.')
-      if (profile.role === 'admin') setIsLoginOpen(true)
+      setIsLoginOpen(true)
+      return false
     }
   }
 
@@ -4749,6 +4756,9 @@ function App() {
         void Promise.resolve().then(() => loadWorkspace(session.user.id)).catch((error: unknown) => {
           setDatabaseMessage(`Could not load Supabase data: ${error instanceof Error ? error.message : 'Unknown error'}`)
         })
+      } else if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordSetup(true)
+        setIsLoginOpen(true)
       }
     }).data.subscription
     return () => {
@@ -4796,6 +4806,19 @@ function App() {
     try {
       const workbookData = await readWorkbookFile(file)
       if (!workbookData) throw new Error('The selected workbook could not be read.')
+      const importedState: SharedAppData = {
+        members: workbookData.members,
+        borrowers: workbookData.borrowers,
+        removedBorrowerTransactions: workbookData.removedBorrowerTransactions,
+        profitTransfers: workbookData.profitTransfers,
+        otherProfits: workbookData.otherProfits ?? [],
+        profitCashouts: workbookData.profitCashouts,
+        deletedSavingsTransactions: workbookData.deletedSavingsTransactions,
+        deletedProfitTransactions: workbookData.deletedProfitTransactions,
+        deletedLoans: workbookData.deletedLoans,
+        undoTransactions: workbookData.undoTransactions,
+      }
+      await saveSharedAppData(importedState)
       setMembers(workbookData.members)
       setBorrowers(workbookData.borrowers)
       setRemovedBorrowerTransactions(workbookData.removedBorrowerTransactions)
@@ -4812,7 +4835,7 @@ function App() {
       setIsSharedDataLoaded(true)
       setNeedsDataMigration(false)
       setLastTransactionUndo(null)
-      setDatabaseMessage('Excel data imported. Saving the migrated data to Supabase…')
+      setDatabaseMessage('Excel data imported to Supabase.')
     } catch (error) {
       setDatabaseMessage(`Excel import failed: ${error instanceof Error ? error.message : 'Unknown error'}`)
     } finally {
@@ -4852,26 +4875,42 @@ function App() {
     const form = event.currentTarget
     const formData = new FormData(form)
     const email = String(formData.get('email') ?? '').trim().toLowerCase()
-    const password = String(formData.get('password') ?? '')
-    setLoginMessage('Signing in to Supabase…')
+    const password = String(formData.get(isPasswordSetup ? 'newPassword' : 'password') ?? '')
+    setLoginMessage(isPasswordSetup ? 'Updating your Supabase password…' : 'Signing in to Supabase…')
 
     try {
       if (!isSupabaseConfigured) {
         throw new Error('Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in .env.local first.')
       }
 
-      const { user } = await signInWithPassword(email, password)
-      await loadWorkspace(user.id)
+      if (isPasswordSetup) {
+        const confirmation = String(formData.get('confirmPassword') ?? '')
+        if (password.length < 8 || password !== confirmation) {
+          throw new Error('Enter matching passwords with at least 8 characters.')
+        }
+        await updatePassword(password)
+        const user = await getCurrentUser()
+        if (!user) throw new Error('Your invitation session expired. Open the invitation link again.')
+        const hasSharedData = await loadWorkspace(user.id)
+        setIsPasswordSetup(false)
+        window.history.replaceState({}, '', window.location.pathname)
+        setIsLoginOpen(!hasSharedData)
+      } else {
+        const { user } = await signInWithPassword(email, password)
+        const hasSharedData = await loadWorkspace(user.id)
+        setIsLoginOpen(!hasSharedData)
+      }
       setLoginMessage('')
-      setIsLoginOpen(false)
       setActiveTab('overview')
       setIsIntroVisible(!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
       setLastTransactionUndo(null)
     } catch (error) {
       setLoginMessage(error instanceof Error ? error.message : 'Could not access Supabase.')
     } finally {
-      const passwordInput = form.elements.namedItem('password')
+      const passwordInput = form.elements.namedItem(isPasswordSetup ? 'newPassword' : 'password')
       if (passwordInput instanceof HTMLInputElement) passwordInput.value = ''
+      const confirmationInput = form.elements.namedItem('confirmPassword')
+      if (confirmationInput instanceof HTMLInputElement) confirmationInput.value = ''
     }
   }
 
@@ -6018,6 +6057,21 @@ function App() {
                   {signedInRole === 'admin' ? 'Administrator' : 'Member'}
                 </span>
               )}
+              {signedInRole === 'admin' && legacyMemberInvitations.length > 0 && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={isInvitingImportedMembers}
+                  onClick={() => void inviteImportedMembers()}
+                >
+                  {isInvitingImportedMembers
+                    ? 'Sending invitations…'
+                    : `Invite ${legacyMemberInvitations.length} existing member(s)`}
+                </button>
+              )}
+              {signedInUser && /(failed|could not|error)/i.test(databaseMessage) && (
+                <p className="database-error" role="alert">{databaseMessage}</p>
+              )}
             </div>
           </header>
           <div key={activeTab} className="tab-transition">
@@ -6038,19 +6092,19 @@ function App() {
             className={`login-overlay ${signedInUser ? '' : 'login-overlay-locked'}`}
             data-theme={isDarkMode ? 'dark' : 'light'}
             onClick={(event) => {
-              if (signedInUser && event.target === event.currentTarget) setIsLoginOpen(false)
+              if (!isPasswordSetup && signedInUser && event.target === event.currentTarget) setIsLoginOpen(false)
             }}
             onKeyDown={(event) => {
-              if (signedInUser && event.key === 'Escape') setIsLoginOpen(false)
+              if (!isPasswordSetup && signedInUser && event.key === 'Escape') setIsLoginOpen(false)
             }}
           >
             <section className="login-dialog" role="dialog" aria-modal="true" aria-labelledby="login-title">
             <div className="login-dialog-header">
               <div>
                 <p className="eyebrow">Funds Organizer</p>
-                <h2 id="login-title">Log in</h2>
+                <h2 id="login-title">{isPasswordSetup ? 'Set your password' : 'Log in'}</h2>
               </div>
-              {signedInUser && (
+              {signedInUser && !isPasswordSetup && (
                 <button
                   type="button"
                   className="login-close-button"
@@ -6086,43 +6140,40 @@ function App() {
                 </label>
               </div>
             )}
-            {signedInRole === 'admin' && legacyMemberInvitations.length > 0 && (
-              <div className="login-database-setup">
-                <p className="login-note">
-                  {legacyMemberInvitations.length} existing member account(s) can be invited to set a new Supabase password.
-                </p>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={isInvitingImportedMembers}
-                  onClick={() => void inviteImportedMembers()}
-                >
-                  {isInvitingImportedMembers ? 'Sending invitations…' : 'Invite existing members'}
-                </button>
-              </div>
-            )}
             <form
               className="login-form"
               onSubmit={(event) => void handleAuthSubmit(event)}
             >
-              <label>
-                Email address
-                <input type="email" name="email" autoComplete="email" required autoFocus />
-              </label>
-              <label>
-                Password
-                <input
-                  type="password"
-                  name="password"
-                  autoComplete="current-password"
-                  required
-                />
-              </label>
+              {!isPasswordSetup ? (
+                <>
+                  <label>
+                    Email address
+                    <input type="email" name="email" autoComplete="email" required autoFocus />
+                  </label>
+                  <label>
+                    Password
+                    <input type="password" name="password" autoComplete="current-password" required />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label>
+                    New password
+                    <input type="password" name="newPassword" autoComplete="new-password" minLength={8} required autoFocus />
+                  </label>
+                  <label>
+                    Confirm password
+                    <input type="password" name="confirmPassword" autoComplete="new-password" minLength={8} required />
+                  </label>
+                </>
+              )}
               <button type="submit" className="primary-button">
-                Sign in
+                {isPasswordSetup ? 'Set password' : 'Sign in'}
               </button>
               <p className="login-note" role="status">
-                {loginMessage || (isSupabaseConfigured
+                {loginMessage || (isPasswordSetup
+                  ? 'Create a password for your Supabase account.'
+                  : isSupabaseConfigured
                   ? 'Use the email and password from your Supabase invitation.'
                   : 'Configure the Supabase project URL and public key in .env.local.')}
               </p>

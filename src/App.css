@@ -547,6 +547,13 @@ p {
   color: #67e8f9;
 }
 
+.database-error {
+  max-width: 280px;
+  color: #fca5a5;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 .dashboard,
 .page-view {
   display: grid;
@@ -2795,6 +2802,10 @@ p {
 
 .account-role.member {
   color: #0e7490;
+}
+
+.app-shell[data-theme='light'] .database-error {
+  color: #b91c1c;
 }
 
 .app-shell[data-theme='light'] .login-note,

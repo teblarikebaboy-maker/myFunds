@@ -82,6 +82,15 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute procedure public.handle_new_user();
 
+insert into public.profiles (id, email, name)
+select
+  id,
+  lower(email),
+  coalesce(nullif(trim(raw_user_meta_data ->> 'name'), ''), split_part(email, '@', 1))
+from auth.users
+where email is not null
+on conflict (id) do nothing;
+
 create or replace function public.add_own_savings_contribution(
   p_member_name text,
   p_amount numeric,
